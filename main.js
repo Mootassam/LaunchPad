@@ -98,12 +98,19 @@ function createHelper() {
   panel.webContents.on('will-navigate', (e) => e.preventDefault());
 
   const wc = site.webContents;
-  // logins with Google / GitHub open popups: let them work, in the same session
+  // Google refuses sign-in inside apps ("This browser or app may not be secure"): do not even try,
+  // tell the panel so it offers to finish this site in the user's own Chrome (already signed in to Google there)
+  const GOOGLE_LOGIN = /^https:\/\/accounts\.google\.com\//i;
+  const googleBlocked = () => { if (helper) { helper.googleBlocked = true; navState(); } };
+  wc.on('will-navigate', (e) => { if (GOOGLE_LOGIN.test(e.url)) { e.preventDefault(); googleBlocked(); } });
+  wc.on('will-redirect', (e) => { if (GOOGLE_LOGIN.test(e.url)) { e.preventDefault(); googleBlocked(); } });
+  // other logins (GitHub, X…) open popups: let them work, in the same session
   wc.setWindowOpenHandler(({ url }) => {
     if (!/^https?:/i.test(url)) return { action: 'deny' };
+    if (GOOGLE_LOGIN.test(url)) { googleBlocked(); return { action: 'deny' }; }
     return { action: 'allow', overrideBrowserWindowOptions: { width: 560, height: 720, autoHideMenuBar: true, webPreferences: { session: ses, sandbox: true, contextIsolation: true } } };
   });
-  const navState = () => sendPanel('nav', { url: wc.getURL(), title: wc.getTitle(), back: wc.navigationHistory.canGoBack(), fwd: wc.navigationHistory.canGoForward(), loading: wc.isLoading() });
+  const navState = () => sendPanel('nav', { url: wc.getURL(), title: wc.getTitle(), googleBlocked: !!(helper && helper.googleBlocked), back: wc.navigationHistory.canGoBack(), fwd: wc.navigationHistory.canGoForward(), loading: wc.isLoading() });
   for (const ev of ['did-navigate', 'did-navigate-in-page', 'did-start-loading', 'did-stop-loading', 'page-title-updated']) wc.on(ev, navState);
   wc.on('did-fail-load', (e, code, desc, url, main) => { if (main && code !== -3) sendPanel('nav', { url, error: desc || 'The page did not load.' }); });
   wc.on('render-process-gone', () => sendPanel('nav', { error: 'The page crashed. Press Reload.' }));
@@ -116,7 +123,7 @@ function openSubmit(pid, sid, queue) {
   if (!p) throw new Error('Choose a product first.');
   if (!s) throw new Error('Site not found.');
   if (!helper) createHelper();
-  helper.pid = pid; helper.sid = sid;
+  helper.pid = pid; helper.sid = sid; helper.googleBlocked = false;
   if (Array.isArray(queue)) helper.queue = queue.filter((x) => x !== sid);
   const url = siteUrl(s, p);
   helper.site.webContents.loadURL(url).catch(() => {});
@@ -387,43 +394,8 @@ H('open-url', (url) => { if (/^https?:\/\//i.test(url)) shell.openExternal(url);
 H('open-data', () => shell.openPath(DATA));
 H('show-file', (f) => { shell.showItemInFolder(f); return true; });
 H('copy', (text) => { clipboard.writeText(String(text == null ? '' : text)); return true; });
-H('sites-logout', async () => { await session.fromPartition(SITE_PART).clearStorageData(); changed('google'); return true; });
+H('sites-logout', async () => { await session.fromPartition(SITE_PART).clearStorageData(); return true; });
 
-// ---- one Google login for every "Continue with Google" button (kept in the sites' browser)
-let googleWin = null;
-async function googleStatus() {
-  const ses = session.fromPartition(SITE_PART);
-  const sid = await ses.cookies.get({ url: 'https://accounts.google.com', name: 'SID' }).catch(() => []);
-  if (!sid.length) return { signedIn: false, emails: [] };
-  let emails = [];
-  try {
-    const r = await ses.fetch('https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser&json=standard', { method: 'POST' });
-    const t = await r.text();
-    emails = [...new Set((t.match(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g) || []))].slice(0, 5);
-  } catch (_) {}
-  return { signedIn: true, emails };
-}
-H('google-status', () => googleStatus());
-H('google-login', () => {
-  if (googleWin && !googleWin.isDestroyed()) { googleWin.focus(); return true; }
-  const ses = session.fromPartition(SITE_PART);
-  googleWin = new BrowserWindow({ width: 520, height: 720, title: 'Sign in to Google', icon: path.join(__dirname, 'assets', 'icon.png'), autoHideMenuBar: true, parent: win || undefined,
-    webPreferences: { session: ses, sandbox: true, contextIsolation: true } });
-  googleWin.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/i.test(url)) googleWin.loadURL(url); return { action: 'deny' }; });
-  googleWin.webContents.on('did-navigate', async (_e, url) => {             // signed in: Google sends you to myaccount -> close by itself
-    if (/^https:\/\/myaccount\.google\.com/i.test(url) && (await googleStatus()).signedIn) setTimeout(() => { if (googleWin && !googleWin.isDestroyed()) googleWin.close(); }, 1200);
-  });
-  googleWin.on('closed', () => { googleWin = null; changed('google'); });
-  googleWin.loadURL('https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fmyaccount.google.com%2F');
-  return true;
-});
-H('google-logout', async () => {
-  const ses = session.fromPartition(SITE_PART);
-  for (const c of await ses.cookies.get({})) if (/(^|\.)(google|youtube)\.com$/i.test(c.domain.replace(/^\./, '')) || /google\.com$/i.test(c.domain)) {
-    await ses.cookies.remove(`http${c.secure ? 's' : ''}://${c.domain.replace(/^\./, '')}${c.path}`, c.name).catch(() => {});
-  }
-  changed('google'); return true;
-});
 
 // ------------------------------------------------------------------ window + theme
 function theme() {

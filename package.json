@@ -1,7 +1,7 @@
-{
+﻿{
   "name": "launchpad",
   "productName": "LaunchPad",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "List your software on 160+ download sites, directories and launch platforms, and track every listing",
   "main": "main.js",
   "private": true,

@@ -96,7 +96,7 @@ function render(scrollTop) {
   view.scrollTop = scrollTop ? 0 : y;
   after[ui.page] && after[ui.page]();
 }
-const after = { settings: () => googleBox() };
+const after = {};
 
 function welcome() {
   return `<div class="page"><div class="card" style="max-width:640px;margin:60px auto;text-align:center;padding:44px">
@@ -431,20 +431,10 @@ function pSettings() {
     ${line('Track visitors per site', 'Adds utm_source=&lt;site&gt; to your website link, so Google Analytics / your stats show which site sends visitors.', sw('utm', st.utm))}
     ${line('Show paid sites', 'Some directories charge to list you. They are never in "Up next".', sw('showPaid', st.showPaid))}
     ${line('Follow-up after', 'Remind me to check a waiting site after this many days.', `<select class="sel" data-set="followUpDays" style="width:120px">${[7, 10, 14, 21, 30].map((d) => `<option value="${d}" ${+st.followUpDays === d ? 'selected' : ''}>${d} days</option>`).join('')}</select>`)}
-    ${line('Google account', 'Sign in to Google once here. After that, the "Continue with Google" button on every site just asks which account: no email or password to type.', `<div class="row" id="g-box"><span class="muted" style="font-size:12.5px">Checking…</span></div>`)}
-    ${line('Site logins', 'LaunchPad keeps you signed in to the sites (in its own browser, separate from Chrome). Sign out of all of them here.', `<button class="btn danger" data-act="logout">${I('logout')}Sign out of all sites</button>`)}
+    ${line('Site logins', 'LaunchPad keeps you signed in to the sites (in its own browser, separate from Chrome). Google does not allow its sign-in inside apps: for "Continue with Google", LaunchPad opens that site in your Chrome. Sign out of all sites here.', `<button class="btn danger" data-act="logout">${I('logout')}Sign out of all sites</button>`)}
     ${line('Your data', esc(S.data), `<div class="row"><button class="btn" data-act="open-data">${I('ext')}Open folder</button><button class="btn" data-act="backup">${I('download')}Backup</button><button class="btn ghost" data-act="restore">Restore…</button></div>`)}
     ${line('Hidden sites', `${S.sites.filter((s) => s.hidden).length} hidden`, `<button class="btn" data-act="unhide" ${S.sites.some((s) => s.hidden) ? '' : 'disabled'}>${I('eye')}Show all again</button>`)}
   </div>`;
-}
-
-async function googleBox() {
-  const box = $('#g-box'); if (!box) return;
-  let g; try { g = await lp.googleStatus(); } catch (_) { g = { signedIn: false, emails: [] }; }
-  if (!$('#g-box')) return;
-  box.innerHTML = g.signedIn
-    ? `<span class="pill st-listed" style="margin-right:8px">${esc(g.emails[0] || 'Signed in')}</span><button class="btn ghost" data-act="google-logout">Sign out</button>`
-    : `<button class="btn primary" data-act="google-login">${I('user')}Sign in to Google</button>`;
 }
 
 // ------------------------------------------------------------------ modals
@@ -551,8 +541,6 @@ const ACT = {
   'restore': () => confirmModal('Restore a backup?', 'Your current data is replaced by the backup (a copy of the current data is kept in the data folder first).', 'Choose backup…', async () => { try { if (await lp.backupRestore()) { await refresh(); render(); toast('Backup restored'); } } catch (e) { toast(e.message, 'bad'); } }),
   'theme': async (el) => { await lp.settings({ theme: el.dataset.v }); await refresh(); render(); },
   'open-data': () => lp.openData(),
-  'google-login': async () => { await lp.googleLogin(); toast('Sign in in the Google window. It closes by itself when done.'); },
-  'google-logout': () => confirmModal('Sign out of Google?', 'LaunchPad forgets your Google login. Sites you already joined stay signed in.', 'Sign out', async () => { await lp.googleLogout(); toast('Signed out of Google'); }, true),
   'logout': () => confirmModal('Sign out of all sites?', 'Removes the logins and cookies LaunchPad keeps for the sites. Your products and progress stay.', 'Sign out', async () => { await lp.sitesLogout(); toast('Signed out of all sites'); }, true),
 };
 

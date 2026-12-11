@@ -30,6 +30,7 @@ function render() {
     <div class="row wrap" style="gap:6px;margin-top:5px"><span class="pill st-${st}">${STATUS[st].label}</span><span class="tag">${esc(KIND[s.kind] || '')}</span>${s.cost !== 'free' ? `<span class="tag ${s.cost}">${s.cost === 'paid' ? 'Paid' : 'Free + paid'}</span>` : ''}${s.lang === 'zh' ? '<span class="tag lang">中文 texts</span>' : ''}</div></div></div>
   <div class="hp-body">
     ${nav.error ? `<div class="err">${esc(nav.error)}</div>` : ''}
+    ${nav.googleBlocked ? `<div class="callout info">${I('info')}<div><b>Google sign-in only works in your own browser.</b> Google blocks it inside apps. Open this site in Chrome (you are already signed in to Google there), press "Continue with Google", then copy your texts from this panel.<div style="margin-top:8px"><button class="btn sm primary" data-a="external">${I('ext', 'sm')}Open in Chrome</button></div></div></div>` : ''}
     ${/just a moment|attention required|verify you are human/i.test(nav.title || '') ? `<div class="callout warn">${I('warn')}<div>The site is checking that you are human (Cloudflare). Wait a few seconds or tick the box. If it keeps failing, press ${I('ext', 'sm')} to finish this site in your own browser (copy your texts from here).</div></div>` : ''}
     ${s.tip ? `<div class="tipbox">${I('bulb')}<div>${esc(s.tip)}</div></div>` : ''}
     <div class="hp-actions">
