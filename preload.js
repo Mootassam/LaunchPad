@@ -7,7 +7,7 @@ const CH = ['state', 'settings', 'product-add', 'product-update', 'product-remov
   'rec-set', 'rec-bulk', 'site-add', 'site-edit', 'site-reset', 'site-remove', 'open-submit',
   'helper-state', 'helper-fill', 'helper-clear', 'helper-insert', 'helper-attach', 'helper-nav', 'helper-status', 'helper-current-url', 'helper-next', 'helper-close',
   'auto-run', 'checks-run', 'texts', 'pad-preview', 'pad-save', 'winget-save', 'sha256', 'csv-save', 'backup-save', 'backup-restore',
-  'open-url', 'open-data', 'show-file', 'copy', 'sites-logout'];
+  'open-url', 'open-data', 'show-file', 'copy', 'sites-logout', 'google-status', 'google-login', 'google-logout'];
 const api = {};
 for (const ch of CH) api[ch.replace(/-([a-z])/g, (m, c) => c.toUpperCase())] = call(ch);
 const EVENTS = ['changed', 'theme', 'helper', 'helper-load', 'nav', 'auto-progress', 'check-progress'];

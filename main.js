@@ -13,9 +13,9 @@ const ex = require('./lib/exporters');
 const { writeAtomic } = require('./lib/util');
 
 app.setAppUserModelId('com.launchpad.app');
+if (process.env.LP_DATA) app.setPath('userData', process.env.LP_DATA);          // tests use a throw-away folder
 if (!app.requestSingleInstanceLock()) { app.quit(); return; }
 
-if (process.env.LP_DATA) app.setPath('userData', process.env.LP_DATA);          // tests use a throw-away folder
 const DATA = app.getPath('userData');            // %APPDATA%\LaunchPad
 const store = new Store(DATA);
 const SITE_PART = 'persist:lp-sites';            // your logins on the sites are kept here (separate from the app)
@@ -387,7 +387,43 @@ H('open-url', (url) => { if (/^https?:\/\//i.test(url)) shell.openExternal(url);
 H('open-data', () => shell.openPath(DATA));
 H('show-file', (f) => { shell.showItemInFolder(f); return true; });
 H('copy', (text) => { clipboard.writeText(String(text == null ? '' : text)); return true; });
-H('sites-logout', async () => { await session.fromPartition(SITE_PART).clearStorageData(); return true; });
+H('sites-logout', async () => { await session.fromPartition(SITE_PART).clearStorageData(); changed('google'); return true; });
+
+// ---- one Google login for every "Continue with Google" button (kept in the sites' browser)
+let googleWin = null;
+async function googleStatus() {
+  const ses = session.fromPartition(SITE_PART);
+  const sid = await ses.cookies.get({ url: 'https://accounts.google.com', name: 'SID' }).catch(() => []);
+  if (!sid.length) return { signedIn: false, emails: [] };
+  let emails = [];
+  try {
+    const r = await ses.fetch('https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser&json=standard', { method: 'POST' });
+    const t = await r.text();
+    emails = [...new Set((t.match(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g) || []))].slice(0, 5);
+  } catch (_) {}
+  return { signedIn: true, emails };
+}
+H('google-status', () => googleStatus());
+H('google-login', () => {
+  if (googleWin && !googleWin.isDestroyed()) { googleWin.focus(); return true; }
+  const ses = session.fromPartition(SITE_PART);
+  googleWin = new BrowserWindow({ width: 520, height: 720, title: 'Sign in to Google', icon: path.join(__dirname, 'assets', 'icon.png'), autoHideMenuBar: true, parent: win || undefined,
+    webPreferences: { session: ses, sandbox: true, contextIsolation: true } });
+  googleWin.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/i.test(url)) googleWin.loadURL(url); return { action: 'deny' }; });
+  googleWin.webContents.on('did-navigate', async (_e, url) => {             // signed in: Google sends you to myaccount -> close by itself
+    if (/^https:\/\/myaccount\.google\.com/i.test(url) && (await googleStatus()).signedIn) setTimeout(() => { if (googleWin && !googleWin.isDestroyed()) googleWin.close(); }, 1200);
+  });
+  googleWin.on('closed', () => { googleWin = null; changed('google'); });
+  googleWin.loadURL('https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fmyaccount.google.com%2F');
+  return true;
+});
+H('google-logout', async () => {
+  const ses = session.fromPartition(SITE_PART);
+  for (const c of await ses.cookies.get({})) if (/(^|\.)(google|youtube)\.com$/i.test(c.domain.replace(/^\./, '')) || /google\.com$/i.test(c.domain)) {
+    await ses.cookies.remove(`http${c.secure ? 's' : ''}://${c.domain.replace(/^\./, '')}${c.path}`, c.name).catch(() => {});
+  }
+  changed('google'); return true;
+});
 
 // ------------------------------------------------------------------ window + theme
 function theme() {

@@ -14,6 +14,13 @@ module.exports = async function shot(win, dir, ctx) {
     await js(`go('sites'); openDrawer('softpedia')`); await snap('drawer');
     await js(`closeDrawer(); ACT['add-site']()`); await snap('modal');
     await js(`closeModal(); document.documentElement.dataset.theme='light'; go('dashboard')`); await snap('dashboard-light');
+    if (process.env.LP_SHOT_GOOGLE) {               // the "Sign in to Google" window
+      const { BrowserWindow } = require('electron');
+      await js(`go('settings'); lp.googleLogin()`); await wait(7000);
+      const g = BrowserWindow.getAllWindows().find((w) => w !== win && /google/i.test(w.webContents.getURL()));
+      if (g) { fs.writeFileSync(path.join(dir, 'google.txt'), g.webContents.getURL() + '\n' + g.webContents.getTitle()); fs.writeFileSync(path.join(dir, 'google.png'), (await g.webContents.capturePage()).toPNG()); g.close(); await wait(800); }
+      await snap('settings-after');
+    }
     if (process.env.LP_SHOT_HELPER) {
       const pid = await js('ui.pid');
       ctx.openSubmit(pid, process.env.LP_SHOT_HELPER, []);
