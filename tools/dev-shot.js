@@ -7,7 +7,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 module.exports = async function shot(win, dir, ctx) {
   fs.mkdirSync(dir, { recursive: true });
   const js = (c) => win.webContents.executeJavaScript(c);
-  const snap = async (name) => { await wait(900); const img = await win.webContents.capturePage(); fs.writeFileSync(path.join(dir, name + '.png'), img.toPNG()); };
+  const snap = async (name) => { await wait(900); win.focus(); const img = await win.webContents.capturePage(); fs.writeFileSync(path.join(dir, name + '.png'), img.toPNG()); };
   try {
     await wait(1500);
     for (const p of ['dashboard', 'sites', 'product', 'toolkit', 'checks', 'settings']) { await js(`go('${p}')`); await snap(p); }
@@ -27,7 +27,8 @@ module.exports = async function shot(win, dir, ctx) {
       // the panel, drawn in the main window (views cannot be captured while hidden)
       win.setSize(420, 900); await win.loadFile(path.join(__dirname, '..', 'ui', 'helper.html')); await wait(1200);
       await win.webContents.executeJavaScript(`document.querySelector('[data-a=fill]') && 1`);
-      fs.writeFileSync(path.join(dir, 'helper-panel.png'), (await win.webContents.capturePage()).toPNG());
+      try { fs.writeFileSync(path.join(dir, 'helper-panel.png'), (await win.webContents.capturePage()).toPNG()); } catch (e) { fs.writeFileSync(path.join(dir, 'panel-error.txt'), String(e)); }
+      fs.writeFileSync(path.join(dir, 'helper-title.txt'), h.site.webContents.getTitle() + ' | ' + process.versions.chrome);
       fs.writeFileSync(path.join(dir, 'helper-result.txt'), await h.panel.webContents.executeJavaScript(`document.querySelector('.result') ? document.querySelector('.result').innerText : 'no result'`));
     }
   } catch (e) { fs.writeFileSync(path.join(dir, 'error.txt'), String(e.stack || e)); }

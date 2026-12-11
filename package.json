@@ -1,7 +1,7 @@
 {
   "name": "launchpad",
   "productName": "LaunchPad",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "List your software on 160+ download sites, directories and launch platforms, and track every listing",
   "main": "main.js",
   "private": true,
@@ -11,8 +11,7 @@
     "test": "node --test test/core.test.js",
     "dist": "powershell -ExecutionPolicy Bypass -File build.ps1"
   },
-  "dependencies": {},
   "devDependencies": {
-    "electron": "33.4.11"
+    "electron": "44.7.0"
   }
 }

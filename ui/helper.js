@@ -30,6 +30,7 @@ function render() {
     <div class="row wrap" style="gap:6px;margin-top:5px"><span class="pill st-${st}">${STATUS[st].label}</span><span class="tag">${esc(KIND[s.kind] || '')}</span>${s.cost !== 'free' ? `<span class="tag ${s.cost}">${s.cost === 'paid' ? 'Paid' : 'Free + paid'}</span>` : ''}${s.lang === 'zh' ? '<span class="tag lang">中文 texts</span>' : ''}</div></div></div>
   <div class="hp-body">
     ${nav.error ? `<div class="err">${esc(nav.error)}</div>` : ''}
+    ${/just a moment|attention required|verify you are human/i.test(nav.title || '') ? `<div class="callout warn">${I('warn')}<div>The site is checking that you are human (Cloudflare). Wait a few seconds or tick the box. If it keeps failing, press ${I('ext', 'sm')} to finish this site in your own browser (copy your texts from here).</div></div>` : ''}
     ${s.tip ? `<div class="tipbox">${I('bulb')}<div>${esc(s.tip)}</div></div>` : ''}
     <div class="hp-actions">
       <button class="btn primary wide" data-a="fill" data-busy-text="Filling">${I('wand')}Fill this page</button>
