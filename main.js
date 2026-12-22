@@ -1,9 +1,14 @@
 'use strict';
 // LaunchPad: list your products on hundreds of download sites, directories and launch platforms.
+// Since 1.1.0 everything opens in your real Google Chrome (Cloudflare checks + Google sign-in work there).
+// This program is the engine: it keeps your data, serves the LaunchPad pages on 127.0.0.1 only, and talks
+// to Chrome (its own LaunchPad profile) when you press Fill / Upload / Back… It shows no window of its own.
 if (process.argv.includes('--uninstall')) { require('./uninstall'); return; }
-const { app, BrowserWindow, BaseWindow, WebContentsView, ipcMain, dialog, shell, Menu, nativeTheme, session, clipboard, nativeImage } = require('electron');
+const { app, dialog, shell, nativeTheme, clipboard, nativeImage, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const http = require('http');
+const crypto = require('crypto');
 const { Store, STATUSES } = require('./lib/store');
 const { CATS, SITES } = require('./lib/sites');
 const { valuesFor, COPY_FIELDS, lengths, domainOf } = require('./lib/texts');
@@ -11,6 +16,7 @@ const { pageFill } = require('./lib/fill');
 const { checkMany } = require('./lib/checks');
 const ex = require('./lib/exporters');
 const { writeAtomic } = require('./lib/util');
+const { ChromeHost } = require('./lib/chrome');
 
 app.setAppUserModelId('com.launchpad.app');
 if (process.env.LP_DATA) app.setPath('userData', process.env.LP_DATA);          // tests use a throw-away folder
@@ -18,16 +24,20 @@ if (!app.requestSingleInstanceLock()) { app.quit(); return; }
 
 const DATA = app.getPath('userData');            // %APPDATA%\LaunchPad
 const store = new Store(DATA);
-const SITE_PART = 'persist:lp-sites';            // your logins on the sites are kept here (separate from the app)
-const CHROME_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome} Safari/537.36`;
-const PANEL_W = 384;
-let win = null;
-let helper = null;                               // { win, site, panel, pid, sid, queue }
+const chrome = new ChromeHost({ profile: path.join(DATA, 'chrome') });   // your logins on the sites are kept here
+const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
+const TOKEN = crypto.randomBytes(18).toString('base64url');            // only LaunchPad's own pages know it
+const PANEL_W = 420;
+const UI = path.join(__dirname, 'ui');
+let base = '';                                   // http://127.0.0.1:<port>
+let mainT = null;                                // Chrome target id of the LaunchPad window
+let helper = null;                               // { pid, sid, queue, siteT, panelT }
 const busy = { checks: false, auto: false };
+const clients = new Set();                       // open LaunchPad pages (server-sent events)
 
-const send = (ch, data) => { if (win && !win.isDestroyed()) win.webContents.send(ch, data); };
-const sendPanel = (ch, data) => { if (helper && !helper.panel.webContents.isDestroyed()) helper.panel.webContents.send(ch, data); };
-const changed = (what) => { send('changed', what); sendPanel('changed', what); };
+const send = (ch, data) => { const msg = `data: ${JSON.stringify({ ch, data })}\n\n`; for (const r of clients) { try { r.write(msg); } catch (_) {} } };
+const sendPanel = send;
+const changed = (what) => send('changed', what);
 
 // ------------------------------------------------------------------ sites: built-in + your edits + your own
 function allSites() {
@@ -71,96 +81,98 @@ function seed() {
   });
 }
 
-// ------------------------------------------------------------------ the submit window: the site on the left, your info on the right
-function layoutHelper() {
-  if (!helper) return;
-  const { width: w, height: h } = helper.win.getContentBounds();
-  helper.site.setBounds({ x: 0, y: 0, width: Math.max(200, w - PANEL_W), height: h });
-  helper.panel.setBounds({ x: Math.max(200, w - PANEL_W), y: 0, width: PANEL_W, height: h });
+// ------------------------------------------------------------------ the submit windows: the site (left) + your info panel (right), both Chrome
+function areas() {
+  const wa = screen.getPrimaryDisplay().workArea;
+  const pw = Math.min(PANEL_W, Math.round(wa.width * 0.32));
+  return { site: { x: wa.x, y: wa.y, width: wa.width - pw, height: wa.height }, panel: { x: wa.x + wa.width - pw, y: wa.y, width: pw, height: wa.height } };
+}
+const alive = async (id) => !!id && (await chrome.targets()).some((t) => t.targetId === id);
+const pageUrl = (file) => `${base}/ui/${file}#t=${TOKEN}`;
+
+async function ensurePanel() {
+  if (await alive(helper.panelT)) return;
+  const a = areas();
+  chrome.launch([`--app=${pageUrl('helper.html')}`, `--window-position=${a.panel.x},${a.panel.y}`, `--window-size=${a.panel.width},${a.panel.height}`]);
+  const t = await chrome.waitTarget((x) => x.url.startsWith(`${base}/ui/helper.html`) && x.targetId !== mainT);
+  if (!t) throw new Error('The LaunchPad panel did not open in Chrome.');
+  helper.panelT = t.targetId;
+  await chrome.place(t.targetId, a.panel).catch(() => {});
 }
 
-function createHelper() {
-  const dark = nativeTheme.shouldUseDarkColors;
-  const bw = new BaseWindow({ width: 1480, height: 920, minWidth: 980, minHeight: 600, title: 'LaunchPad · Submit', backgroundColor: dark ? '#0d1220' : '#f6f7fb', icon: path.join(__dirname, 'assets', 'icon.png'), show: false });
-  const ses = session.fromPartition(SITE_PART);
-  const site = new WebContentsView({ webPreferences: { session: ses, contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: true } });
-  const panel = new WebContentsView({ webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false } });
-  site.setBackgroundColor('#ffffff');
-  panel.setBackgroundColor(dark ? '#0d1220' : '#f6f7fb');
-  bw.contentView.addChildView(site);
-  bw.contentView.addChildView(panel);
-  helper = { win: bw, site, panel, pid: null, sid: null, queue: [] };
-  layoutHelper();
-  for (const ev of ['resize', 'resized', 'maximize', 'unmaximize', 'restore', 'enter-full-screen', 'leave-full-screen']) bw.on(ev, () => { layoutHelper(); setTimeout(layoutHelper, 60); });
-  bw.on('closed', () => { try { site.webContents.close(); panel.webContents.close(); } catch (_) {} helper = null; send('helper', { open: false }); });
-  panel.webContents.loadFile(path.join(__dirname, 'ui', 'helper.html'));
-  panel.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/i.test(url)) shell.openExternal(url); return { action: 'deny' }; });
-  panel.webContents.on('will-navigate', (e) => e.preventDefault());
-
-  const wc = site.webContents;
-  // Google refuses sign-in inside apps ("This browser or app may not be secure"): do not even try,
-  // tell the panel so it offers to finish this site in the user's own Chrome (already signed in to Google there)
-  const GOOGLE_LOGIN = /^https:\/\/accounts\.google\.com\//i;
-  const googleBlocked = () => { if (helper) { helper.googleBlocked = true; navState(); } };
-  wc.on('will-navigate', (e) => { if (GOOGLE_LOGIN.test(e.url)) { e.preventDefault(); googleBlocked(); } });
-  wc.on('will-redirect', (e) => { if (GOOGLE_LOGIN.test(e.url)) { e.preventDefault(); googleBlocked(); } });
-  // other logins (GitHub, X…) open popups: let them work, in the same session
-  wc.setWindowOpenHandler(({ url }) => {
-    if (!/^https?:/i.test(url)) return { action: 'deny' };
-    if (GOOGLE_LOGIN.test(url)) { googleBlocked(); return { action: 'deny' }; }
-    return { action: 'allow', overrideBrowserWindowOptions: { width: 560, height: 720, autoHideMenuBar: true, webPreferences: { session: ses, sandbox: true, contextIsolation: true } } };
-  });
-  const navState = () => sendPanel('nav', { url: wc.getURL(), title: wc.getTitle(), googleBlocked: !!(helper && helper.googleBlocked), back: wc.navigationHistory.canGoBack(), fwd: wc.navigationHistory.canGoForward(), loading: wc.isLoading() });
-  for (const ev of ['did-navigate', 'did-navigate-in-page', 'did-start-loading', 'did-stop-loading', 'page-title-updated']) wc.on(ev, navState);
-  wc.on('did-fail-load', (e, code, desc, url, main) => { if (main && code !== -3) sendPanel('nav', { url, error: desc || 'The page did not load.' }); });
-  wc.on('render-process-gone', () => sendPanel('nav', { error: 'The page crashed. Press Reload.' }));
-  bw.show();
-  return helper;
-}
-
-function openSubmit(pid, sid, queue) {
+async function openSubmit(pid, sid, queue, closeOld) {
   const p = store.product(pid); const s = siteById(sid);
   if (!p) throw new Error('Choose a product first.');
   if (!s) throw new Error('Site not found.');
-  if (!helper) createHelper();
-  helper.pid = pid; helper.sid = sid; helper.googleBlocked = false;
+  if (!helper) helper = { pid, sid, queue: [], siteT: null, panelT: null };
+  helper.pid = pid; helper.sid = sid;
   if (Array.isArray(queue)) helper.queue = queue.filter((x) => x !== sid);
   const url = siteUrl(s, p);
-  helper.site.webContents.loadURL(url).catch(() => {});
-  helper.win.setTitle(`${s.name} · ${p.name} · LaunchPad`);
+  const a = areas();
+  if (await alive(helper.siteT)) {
+    // a new tab in the site window: a form you already filled is never lost ("Leave site?" never blocks)
+    const c = await chrome.connect(); const old = helper.siteT;
+    helper.siteT = (await c.send('Target.createTarget', { url })).targetId;
+    if (closeOld) c.send('Target.closeTarget', { targetId: old }).catch(() => {});      // "Next site": the last one is done
+    await chrome.front(helper.siteT);
+  } else helper.siteT = await chrome.newWindow(url, a.site);
+  await ensurePanel();
   const r = store.rec(pid, sid);
   if (!r || r.status === 'todo') { store.setRec(pid, sid, { status: 'doing' }); store.log(pid, sid, 'Opened'); changed('progress'); }
-  if (helper.win.isMinimized()) helper.win.restore();
-  helper.win.show(); helper.win.focus();
+  await chrome.front(helper.panelT); await chrome.front(helper.siteT);
   sendPanel('helper-load', helperState());
   send('helper', { open: true, pid, sid });
+  navState();
   return true;
 }
 
-function helperState() {
-  if (!helper) return null;
+async function siteUrlNow() {
+  if (!helper || !helper.siteT) return '';
+  const t = (await chrome.targets()).find((x) => x.targetId === helper.siteT);
+  return t ? t.url : '';
+}
+async function navState() {
+  if (!helper || !helper.siteT) return;
+  try {
+    const t = (await chrome.targets()).find((x) => x.targetId === helper.siteT);
+    if (!t) return sendPanel('nav', { url: '', error: 'The site window was closed. Press "Open the site" (home) to open it again.' });
+    const h = await chrome.page(helper.siteT, 'Page.getNavigationHistory').catch(() => null);
+    sendPanel('nav', { url: t.url, title: t.title, googleBlocked: false, back: !!(h && h.currentIndex > 0), fwd: !!(h && h.currentIndex < h.entries.length - 1), loading: false });
+  } catch (_) {}
+}
+
+async function helperNav(what, url) {
+  if (!helper) return false;
   const p = store.product(helper.pid); const s = siteById(helper.sid);
-  if (!p || !s) return null;
-  const v = valuesFor(p, s, { utm: store.settings.utm });
-  return {
-    product: { id: p.id, name: p.name, logo: p.logo, color: p.color, screenshots: p.screenshots || [], hasLogo: !!(p.logo && fs.existsSync(p.logo)) },
-    site: s, cat: CATS[s.cat], rec: store.rec(p.id, s.id) || { status: 'todo' },
-    fields: COPY_FIELDS.filter(([k]) => v[k]).map(([k, label]) => ({ k, label, v: v[k] })),
-    queue: helper.queue.map((x) => { const q = siteById(x); return q ? { id: q.id, name: q.name } : null; }).filter(Boolean),
-    dark: nativeTheme.shouldUseDarkColors,
-  };
+  if (what === 'home' && !(await alive(helper.siteT))) { helper.siteT = await chrome.newWindow(siteUrl(s, p), areas().site); return true; }
+  if (!(await alive(helper.siteT))) throw new Error('The site window was closed.');
+  const T = helper.siteT;
+  if (what === 'back' || what === 'fwd') {
+    const h = await chrome.page(T, 'Page.getNavigationHistory');
+    const e = h.entries[h.currentIndex + (what === 'back' ? -1 : 1)];
+    if (e) await chrome.page(T, 'Page.navigateToHistoryEntry', { entryId: e.id });
+  } else if (what === 'reload') await chrome.page(T, 'Page.reload', {});
+  else if (what === 'home') await chrome.page(T, 'Page.navigate', { url: siteUrl(s, p) });
+  else if (what === 'go' && url) await chrome.page(T, 'Page.navigate', { url: /^https?:\/\//i.test(url) ? url : 'https://' + url });
+  else if (what === 'external') shell.openExternal(await siteUrlNow());     // your everyday Chrome / browser
+  await chrome.front(T);
+  setTimeout(navState, 400);
+  return true;
+}
+
+async function closeHelper() {
+  if (!helper) return true;
+  const c = await chrome.connect();
+  for (const id of [helper.panelT]) if (id) await c.send('Target.closeTarget', { targetId: id }).catch(() => {});
+  helper = null; send('helper', { open: false });
+  return true;
 }
 
 // run the fill code in every frame of the page (forms inside iframes too)
 async function inFrames(fnArgs) {
-  const wc = helper.site.webContents;
+  if (!helper || !(await alive(helper.siteT))) throw new Error('The site window is closed. Press "Open the site" first.');
   const code = `(${pageFill.toString()})(${JSON.stringify(fnArgs.values || {})}, ${JSON.stringify(fnArgs.opt)})`;
-  const frames = [wc.mainFrame, ...wc.mainFrame.framesInSubtree.filter((f) => f !== wc.mainFrame)];
-  const results = [];
-  for (const f of frames) {
-    try { const r = await Promise.race([f.executeJavaScript(code), new Promise((res) => setTimeout(() => res(null), 4000))]); if (r) results.push(r); } catch (_) { /* a frame that does not allow it */ }
-  }
-  return results;
+  return chrome.evalFrames(helper.siteT, code);
 }
 
 async function fillPage(overwrite) {
@@ -177,51 +189,46 @@ async function insertValue(text) {
   if (!helper) throw new Error('The submit window is closed.');
   const res = await inFrames({ opt: { mode: 'insert', text: String(text || '') } });
   const ok = res.some((r) => r.inserted);
-  if (ok) helper.site.webContents.focus();
+  if (ok) await chrome.front(helper.siteT);
   return ok;
 }
 
 // put your logo / screenshots into the page's "upload" boxes (Chrome DevTools protocol, like a real file pick)
 async function attachFiles(which) {
-  if (!helper) throw new Error('The submit window is closed.');
+  if (!helper || !(await alive(helper.siteT))) throw new Error('The site window is closed.');
   const p = store.product(helper.pid);
   const logo = p.logo && fs.existsSync(p.logo) ? p.logo : null;
   const shots = (p.screenshots || []).filter((f) => fs.existsSync(f));
   if (!logo && !shots.length) throw new Error('Add a logo or screenshots to the product first.');
-  const dbg = helper.site.webContents.debugger;
-  let attached = false;
-  try {
-    if (!dbg.isAttached()) { dbg.attach('1.3'); attached = true; }
-    const { root } = await dbg.sendCommand('DOM.getDocument', { depth: -1, pierce: true });
-    const { nodeIds } = await dbg.sendCommand('DOM.querySelectorAll', { nodeId: root.nodeId, selector: 'input[type=file]' });
-    if (!nodeIds.length) return { count: 0, note: 'This page has no upload box yet (some sites show it after a click). Click "Upload" on the page, then try again.' };
-    let count = 0; const used = [];
-    for (const nodeId of nodeIds) {
-      const { node } = await dbg.sendCommand('DOM.describeNode', { nodeId });
-      const attrs = {}; for (let i = 0; i < (node.attributes || []).length; i += 2) attrs[node.attributes[i].toLowerCase()] = node.attributes[i + 1];
-      if ('disabled' in attrs) continue;
-      const hint = `${attrs.name || ''} ${attrs.id || ''} ${attrs.accept || ''} ${attrs['aria-label'] || ''} ${attrs.class || ''}`.toLowerCase();
-      if (attrs.accept && !/image|png|jpe?g|webp|\*/.test(attrs.accept)) continue;      // not an image box
-      const isLogo = /logo|icon|avatar|thumb/.test(hint);
-      const multiple = 'multiple' in attrs;
-      let files;
-      if (which === 'logo' || (which === 'auto' && isLogo)) files = logo ? [logo] : shots.slice(0, 1);
-      else if (which === 'shots' || which === 'auto') files = shots.length ? (multiple ? shots : [shots[used.length % shots.length]]) : logo ? [logo] : [];
-      if (!files || !files.length) continue;
-      await dbg.sendCommand('DOM.setFileInputFiles', { nodeId, files });
-      used.push(...files); count++;
-      if (which === 'logo') break;
-    }
-    return { count, files: used.map((f) => path.basename(f)) };
-  } finally {
-    if (attached) { try { dbg.detach(); } catch (_) {} }
+  const T = helper.siteT;
+  const send2 = (m, prm) => chrome.page(T, m, prm);
+  const { root } = await send2('DOM.getDocument', { depth: -1, pierce: true });
+  const { nodeIds } = await send2('DOM.querySelectorAll', { nodeId: root.nodeId, selector: 'input[type=file]' });
+  if (!nodeIds.length) return { count: 0, note: 'This page has no upload box yet (some sites show it after a click). Click "Upload" on the page, then try again.' };
+  let count = 0; const used = [];
+  for (const nodeId of nodeIds) {
+    const { node } = await send2('DOM.describeNode', { nodeId });
+    const attrs = {}; for (let i = 0; i < (node.attributes || []).length; i += 2) attrs[node.attributes[i].toLowerCase()] = node.attributes[i + 1];
+    if ('disabled' in attrs) continue;
+    const hint = `${attrs.name || ''} ${attrs.id || ''} ${attrs.accept || ''} ${attrs['aria-label'] || ''} ${attrs.class || ''}`.toLowerCase();
+    if (attrs.accept && !/image|png|jpe?g|webp|\*/.test(attrs.accept)) continue;      // not an image box
+    const isLogo = /logo|icon|avatar|thumb/.test(hint);
+    const multiple = 'multiple' in attrs;
+    let files;
+    if (which === 'logo' || (which === 'auto' && isLogo)) files = logo ? [logo] : shots.slice(0, 1);
+    else if (which === 'shots' || which === 'auto') files = shots.length ? (multiple ? shots : [shots[used.length % shots.length]]) : logo ? [logo] : [];
+    if (!files || !files.length) continue;
+    await send2('DOM.setFileInputFiles', { nodeId, files });
+    used.push(...files); count++;
+    if (which === 'logo') break;
   }
+  return { count, files: used.map((f) => path.basename(f)) };
 }
 
 function nextInQueue() {
   if (!helper || !helper.queue.length) return false;
   const next = helper.queue.shift();
-  return openSubmit(helper.pid, next);
+  return openSubmit(helper.pid, next, null, true);
 }
 
 // ------------------------------------------------------------------ one-click "website info" pages (opening the page creates it)
@@ -230,21 +237,27 @@ async function runAutoPages(pid, sids) {
   const p = store.product(pid);
   if (!p || !p.website) throw new Error('Add your website to the product first.');
   busy.auto = true;
-  const ses = session.fromPartition(SITE_PART);
-  const hidden = new BrowserWindow({ show: false, width: 1280, height: 900, webPreferences: { session: ses, sandbox: true, contextIsolation: true, javascript: true, images: false } });
-  hidden.webContents.setAudioMuted(true);
-  hidden.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  const c = await chrome.connect();
+  const T = await chrome.newWindow('about:blank');
+  try { const { windowId } = await c.send('Browser.getWindowForTarget', { targetId: T }); await c.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } }); } catch (_) {}
   let done = 0, ok = 0;
   try {
     for (const sid of sids) {
       const s = siteById(sid); if (!s) continue;
       const url = siteUrl(s, p);
       let code = 0;
-      const onNav = (e, u, httpCode) => { if (httpCode) code = httpCode; };
-      hidden.webContents.on('did-navigate', onNav);
-      await Promise.race([hidden.webContents.loadURL(url).catch(() => {}), new Promise((r) => setTimeout(r, 30000))]);
-      await new Promise((r) => setTimeout(r, 2500));          // let the site build its page
-      hidden.webContents.off('did-navigate', onNav);
+      try {
+        await chrome.page(T, 'Page.navigate', { url }, 30000);
+        const t0 = Date.now();
+        while (Date.now() - t0 < 30000) {
+          const r = await chrome.page(T, 'Runtime.evaluate', { expression: 'document.readyState', returnByValue: true }).catch(() => null);
+          if (r && r.result && r.result.value === 'complete') break;
+          await new Promise((res) => setTimeout(res, 500));
+        }
+        await new Promise((res) => setTimeout(res, 2500));          // let the site build its page
+        const st = await chrome.page(T, 'Runtime.evaluate', { expression: "(performance.getEntriesByType('navigation')[0]||{}).responseStatus||0", returnByValue: true }).catch(() => null);
+        code = (st && st.result && st.result.value) || 0;
+      } catch (_) { /* counted as not good */ }
       done++;
       const good = code >= 200 && code < 400;
       if (good) ok++;
@@ -255,10 +268,24 @@ async function runAutoPages(pid, sids) {
     store.log(pid, null, `Created ${ok} website info pages`);
   } finally {
     busy.auto = false;
-    if (!hidden.isDestroyed()) hidden.destroy();
+    await c.send('Target.closeTarget', { targetId: T }).catch(() => {});
     changed('progress');
   }
   return { done, ok };
+}
+
+function helperState() {
+  if (!helper) return null;
+  const p = store.product(helper.pid); const s = siteById(helper.sid);
+  if (!p || !s) return null;
+  const v = valuesFor(p, s, { utm: store.settings.utm });
+  return {
+    product: { id: p.id, name: p.name, logo: p.logo, color: p.color, screenshots: p.screenshots || [], hasLogo: !!(p.logo && fs.existsSync(p.logo)) },
+    site: s, cat: CATS[s.cat], rec: store.rec(p.id, s.id) || { status: 'todo' },
+    fields: COPY_FIELDS.filter(([k]) => v[k]).map(([k, label]) => ({ k, label, v: v[k] })),
+    queue: helper.queue.map((x) => { const q = siteById(x); return q ? { id: q.id, name: q.name } : null; }).filter(Boolean),
+    dark: nativeTheme.shouldUseDarkColors,
+  };
 }
 
 // ------------------------------------------------------------------ checks: backlink + version on your listing pages
@@ -271,8 +298,7 @@ async function runChecks(pid, sids) {
     .map((j) => ({ ...j, url: j.rec.listingUrl, product: p }));
   if (!jobs.length) throw new Error('No listing links yet. When a site lists you, paste the link to your page there.');
   busy.checks = true;
-  const ses = session.fromPartition(SITE_PART);
-  const fetchFn = (url, opts) => ses.fetch(url, opts);
+  const fetchFn = (url, opts = {}) => fetch(url, { ...opts, headers: { 'user-agent': CHROME_UA, 'accept-language': 'en-US,en;q=0.9', ...(opts.headers || {}) } });
   try {
     await checkMany(fetchFn, jobs, (j, res, done, total) => {
       store.setRec(pid, j.sid, { check: res });
@@ -283,8 +309,10 @@ async function runChecks(pid, sids) {
   return { count: jobs.length };
 }
 
-// ------------------------------------------------------------------ IPC
-const H = (ch, fn) => ipcMain.handle(ch, async (e, ...a) => { try { return { ok: true, data: await fn(...a) }; } catch (err) { return { ok: false, error: String(err && err.message || err) }; } });
+
+// ------------------------------------------------------------------ IPC over HTTP (127.0.0.1 only, secret token)
+const HANDLERS = new Map();
+function H(ch, fn) { HANDLERS.set(ch, fn); }
 
 H('state', () => ({ settings: store.settings, products: store.products(), progress: store.data.progress, sites: allSites(), cats: CATS, statuses: STATUSES,
   activity: store.data.activity.slice(0, 60), version: app.getVersion(), data: DATA, dark: nativeTheme.shouldUseDarkColors, helper: helper ? { pid: helper.pid, sid: helper.sid } : null, busy }));
@@ -294,11 +322,11 @@ H('product-update', (pid, patch) => { const p = store.updateProduct(pid, patch);
 H('product-remove', (pid) => { store.removeProduct(pid); changed('products'); return true; });
 H('product-duplicate', (pid) => { const p = store.product(pid); const { id, created, updated, ...rest } = p; const n = store.addProduct({ ...rest, name: p.name + ' (copy)' }); changed('products'); return n; });
 H('pick-images', async (multi) => {
-  const r = await dialog.showOpenDialog(BrowserWindow.getFocusedWindow() || win, { properties: multi ? ['openFile', 'multiSelections'] : ['openFile'], filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'ico'] }] });
+  const r = await dialog.showOpenDialog({ properties: multi ? ['openFile', 'multiSelections'] : ['openFile'], filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'ico'] }] });
   return r.canceled ? null : r.filePaths;
 });
 H('pick-installer', async () => {
-  const r = await dialog.showOpenDialog(win, { properties: ['openFile'], title: 'Choose your installer', filters: [{ name: 'Installers', extensions: ['exe', 'msi', 'msix', 'zip'] }] });
+  const r = await dialog.showOpenDialog({ properties: ['openFile'], title: 'Choose your installer', filters: [{ name: 'Installers', extensions: ['exe', 'msi', 'msix', 'zip'] }] });
   if (r.canceled) return null;
   const f = r.filePaths[0]; const info = ex.fileInfo(f);
   return { path: f, mb: info ? info.mb : 0, type: ex.installerKind(f) };
@@ -318,29 +346,19 @@ H('helper-fill', (overwrite) => fillPage(overwrite));
 H('helper-clear', async () => { if (helper) await inFrames({ opt: { mode: 'clear' } }); return true; });
 H('helper-insert', (text) => insertValue(text));
 H('helper-attach', (which) => attachFiles(which || 'auto'));
-H('helper-nav', (what, url) => {
-  if (!helper) return false;
-  const wc = helper.site.webContents;
-  if (what === 'back' && wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
-  else if (what === 'fwd' && wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
-  else if (what === 'reload') wc.reload();
-  else if (what === 'home') { const p = store.product(helper.pid); const s = siteById(helper.sid); wc.loadURL(siteUrl(s, p)).catch(() => {}); }
-  else if (what === 'go' && url) { const u = /^https?:\/\//i.test(url) ? url : 'https://' + url; wc.loadURL(u).catch(() => {}); }
-  else if (what === 'external') shell.openExternal(wc.getURL());
-  return true;
-});
-H('helper-status', (status, extra) => {
+H('helper-nav', (what, url) => helperNav(what, url));
+H('helper-status', async (status, extra) => {
   if (!helper) throw new Error('The submit window is closed.');
   const patch = { status, ...(extra || {}) };
-  if (status === 'listed' && !patch.listingUrl) { const u = helper.site.webContents.getURL(); if (u && !u.startsWith(siteById(helper.sid).home)) patch.listingUrl = u; }
+  if (status === 'listed' && !patch.listingUrl) { const u = await siteUrlNow(); if (u && !u.startsWith(siteById(helper.sid).home)) patch.listingUrl = u; }
   store.setRec(helper.pid, helper.sid, patch);
   const s = siteById(helper.sid); store.log(helper.pid, helper.sid, `${s.name}: ${status}`);
   changed('progress');
   return helperState();
 });
-H('helper-current-url', () => (helper ? helper.site.webContents.getURL() : ''));
+H('helper-current-url', () => siteUrlNow());
 H('helper-next', () => nextInQueue());
-H('helper-close', () => { if (helper) helper.win.close(); return true; });
+H('helper-close', () => closeHelper());
 
 H('auto-run', (pid, sids) => runAutoPages(pid, sids));
 H('checks-run', (pid, sids) => runChecks(pid, sids));
@@ -349,14 +367,14 @@ H('texts', (pid) => { const p = store.product(pid); return { lengths: lengths(p)
 H('pad-preview', (pid) => ex.pad(store.product(pid)));
 H('pad-save', async (pid) => {
   const p = store.product(pid);
-  const r = await dialog.showSaveDialog(win, { title: 'Save PAD file', defaultPath: path.join(app.getPath('desktop'), `${p.name.replace(/[^\w-]+/g, '_')}_pad.xml`), filters: [{ name: 'PAD XML', extensions: ['xml'] }] });
+  const r = await dialog.showSaveDialog({ title: 'Save PAD file', defaultPath: path.join(app.getPath('desktop'), `${p.name.replace(/[^\w-]+/g, '_')}_pad.xml`), filters: [{ name: 'PAD XML', extensions: ['xml'] }] });
   if (r.canceled) return null;
   fs.writeFileSync(r.filePath, ex.pad(p), 'utf8');
   return r.filePath;
 });
 H('winget-save', async (pid) => {
   const p = store.product(pid);
-  const r = await dialog.showOpenDialog(win, { title: 'Choose where to save the winget files', properties: ['openDirectory', 'createDirectory'], defaultPath: app.getPath('desktop') });
+  const r = await dialog.showOpenDialog({ title: 'Choose where to save the winget files', properties: ['openDirectory', 'createDirectory'], defaultPath: app.getPath('desktop') });
   if (r.canceled) return null;
   return ex.winget(p, r.filePaths[0]);
 });
@@ -368,19 +386,19 @@ H('csv-save', async (pid) => {
     const r = recs[s.id] || {};
     rows.push([s.name, (CATS[s.cat] || {}).name || s.cat, ['', 'High', 'Good', 'Small'][s.tier] || '', s.cost, r.status || 'todo', r.updated ? new Date(r.updated).toISOString().slice(0, 10) : '', r.listingUrl || '', r.check ? (r.check.backlink || r.check.state) : '', r.check ? r.check.version || '' : '', r.note || '', siteUrl(s, p)]);
   }
-  const d = await dialog.showSaveDialog(win, { title: 'Save report', defaultPath: path.join(app.getPath('desktop'), `${p.name.replace(/[^\w-]+/g, '_')}_listings.csv`), filters: [{ name: 'CSV (Excel)', extensions: ['csv'] }] });
+  const d = await dialog.showSaveDialog({ title: 'Save report', defaultPath: path.join(app.getPath('desktop'), `${p.name.replace(/[^\w-]+/g, '_')}_listings.csv`), filters: [{ name: 'CSV (Excel)', extensions: ['csv'] }] });
   if (d.canceled) return null;
   fs.writeFileSync(d.filePath, ex.csv(rows), 'utf8');
   return d.filePath;
 });
 H('backup-save', async () => {
-  const d = await dialog.showSaveDialog(win, { title: 'Save a backup', defaultPath: path.join(app.getPath('documents'), `LaunchPad-backup-${new Date().toISOString().slice(0, 10)}.json`), filters: [{ name: 'Backup', extensions: ['json'] }] });
+  const d = await dialog.showSaveDialog({ title: 'Save a backup', defaultPath: path.join(app.getPath('documents'), `LaunchPad-backup-${new Date().toISOString().slice(0, 10)}.json`), filters: [{ name: 'Backup', extensions: ['json'] }] });
   if (d.canceled) return null;
   fs.writeFileSync(d.filePath, JSON.stringify(store.data, null, 1), 'utf8');
   return d.filePath;
 });
 H('backup-restore', async () => {
-  const r = await dialog.showOpenDialog(win, { title: 'Restore a backup', properties: ['openFile'], filters: [{ name: 'Backup', extensions: ['json'] }] });
+  const r = await dialog.showOpenDialog({ title: 'Restore a backup', properties: ['openFile'], filters: [{ name: 'Backup', extensions: ['json'] }] });
   if (r.canceled) return null;
   const d = JSON.parse(fs.readFileSync(r.filePaths[0], 'utf8').replace(/^\uFEFF/, ''));
   if (!d || !Array.isArray(d.products) || typeof d.progress !== 'object') throw new Error('This is not a LaunchPad backup.');
@@ -394,42 +412,97 @@ H('open-url', (url) => { if (/^https?:\/\//i.test(url)) shell.openExternal(url);
 H('open-data', () => shell.openPath(DATA));
 H('show-file', (f) => { shell.showItemInFolder(f); return true; });
 H('copy', (text) => { clipboard.writeText(String(text == null ? '' : text)); return true; });
-H('sites-logout', async () => { await session.fromPartition(SITE_PART).clearStorageData(); return true; });
+H('sites-logout', async () => { const c = await chrome.connect(); await c.send('Storage.clearCookies', {}); return true; });
 
 
-// ------------------------------------------------------------------ window + theme
+
+// ------------------------------------------------------------------ theme
 function theme() {
   const t = store.settings.theme;
   nativeTheme.themeSource = t === 'light' ? 'light' : t === 'dark' ? 'dark' : 'system';
-  const dark = nativeTheme.shouldUseDarkColors;
-  if (win && !win.isDestroyed()) { try { win.setTitleBarOverlay({ color: dark ? '#0b101c' : '#f6f7fb', symbolColor: dark ? '#9aa6bf' : '#4b5568', height: 44 }); } catch (_) {} }
-  send('theme', { dark }); sendPanel('theme', { dark });
+  send('theme', { dark: nativeTheme.shouldUseDarkColors });
 }
-nativeTheme.on('updated', () => { send('theme', { dark: nativeTheme.shouldUseDarkColors }); sendPanel('theme', { dark: nativeTheme.shouldUseDarkColors }); });
+nativeTheme.on('updated', () => send('theme', { dark: nativeTheme.shouldUseDarkColors }));
 
-async function createWindow() {
-  try { await session.defaultSession.clearCache(); await session.defaultSession.clearCodeCaches({}); } catch (_) {}
-  theme();
-  const dark = nativeTheme.shouldUseDarkColors;
-  win = new BrowserWindow({
-    width: 1380, height: 880, minWidth: 1080, minHeight: 680, show: false, backgroundColor: dark ? '#0b101c' : '#f6f7fb',
-    titleBarStyle: 'hidden', titleBarOverlay: { color: dark ? '#0b101c' : '#f6f7fb', symbolColor: dark ? '#9aa6bf' : '#4b5568', height: 44 },
-    icon: path.join(__dirname, 'assets', 'icon.png'),
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: true },
+// ------------------------------------------------------------------ the local server
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
+function serve(req, res) {
+  const host = req.headers.host || '';
+  if (host !== base.replace('http://', '')) { res.writeHead(403); return res.end(); }          // blocks other sites (DNS rebinding)
+  const u = new URL(req.url, base);
+  const hdr = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
+  if (u.pathname === '/events') {
+    if (u.searchParams.get('t') !== TOKEN) { res.writeHead(403); return res.end(); }
+    res.writeHead(200, { ...hdr, 'content-type': 'text/event-stream', connection: 'keep-alive' });
+    res.write('retry: 1500\n\n');
+    clients.add(res); req.on('close', () => clients.delete(res));
+    return;
+  }
+  if (u.pathname.startsWith('/api/')) {
+    if (req.method !== 'POST' || req.headers['x-lp'] !== TOKEN) { res.writeHead(403); return res.end(); }
+    const fn = HANDLERS.get(u.pathname.slice(5));
+    let body = '';
+    req.on('data', (d) => { body += d; if (body.length > 5e6) req.destroy(); });
+    req.on('end', async () => {
+      let out;
+      try { if (!fn) throw new Error('Unknown action.'); const args = body ? JSON.parse(body) : []; out = { ok: true, data: await fn(...(Array.isArray(args) ? args : [])) }; }
+      catch (err) { out = { ok: false, error: String(err && err.message || err) }; }
+      res.writeHead(200, { ...hdr, 'content-type': 'application/json' });
+      res.end(JSON.stringify(out === undefined ? null : out, (k, v) => (v === undefined ? null : v)));
+    });
+    return;
+  }
+  if (u.pathname === '/' ) { res.writeHead(302, { location: '/ui/index.html' }); return res.end(); }
+  const rel = decodeURIComponent(u.pathname).replace(/^\/+/, '');
+  const file = path.normalize(path.join(__dirname, rel));
+  const okDir = file.startsWith(UI + path.sep) || file.startsWith(path.join(__dirname, 'assets') + path.sep);
+  if (!okDir || !fs.existsSync(file) || !fs.statSync(file).isFile()) { res.writeHead(404); return res.end('Not found'); }
+  res.writeHead(200, { ...hdr, 'content-type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream' });
+  fs.createReadStream(file).pipe(res);
+}
+
+function listen() {
+  return new Promise((resolve, reject) => {
+    const srv = http.createServer(serve);
+    const tryPort = (port) => {
+      srv.once('error', (e) => { if (port) tryPort(0); else reject(e); });
+      srv.listen(port, '127.0.0.1', () => { base = `http://127.0.0.1:${srv.address().port}`; resolve(srv); });
+    };
+    tryPort(Number(process.env.LP_PORT) || 47615);
   });
-  win.loadFile(path.join(__dirname, 'ui', 'index.html'));
-  win.once('ready-to-show', () => { win.show(); if (process.env.LP_SHOT) require('./tools/dev-shot')(win, process.env.LP_SHOT, { openSubmit, helper: () => helper }); });
-  win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/i.test(url)) shell.openExternal(url); return { action: 'deny' }; });
-  win.webContents.on('will-navigate', (e) => e.preventDefault());
-  win.on('closed', () => { win = null; if (helper) helper.win.close(); });
 }
 
-app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); } });
-app.whenReady().then(() => {
-  Menu.setApplicationMenu(null);
-  session.fromPartition(SITE_PART).setUserAgent(CHROME_UA);     // sites see a normal Chrome browser
-  seed();
-  createWindow();
-});
-app.on('window-all-closed', () => { store.save(true); app.quit(); });
+// ------------------------------------------------------------------ start: open LaunchPad in Chrome
+async function openMain() {
+  if (mainT && await alive(mainT).catch(() => false)) { await chrome.front(mainT); return; }
+  const wa = screen.getPrimaryDisplay().workArea;
+  const w = Math.min(1380, wa.width), h = Math.min(880, wa.height);
+  chrome.launch([`--app=${pageUrl('index.html')}`, `--window-size=${w},${h}`, `--window-position=${wa.x + Math.round((wa.width - w) / 2)},${wa.y + Math.round((wa.height - h) / 2)}`]);
+  await chrome.connect();
+  const t = await chrome.waitTarget((x) => x.url.startsWith(`${base}/ui/index.html`) && (!helper || x.targetId !== helper.panelT));
+  if (t) mainT = t.targetId;
+}
+
+async function start() {
+  seed(); theme();
+  await listen();
+  await openMain();
+  const c = await chrome.connect();
+  c.on((method, prm) => {
+    if (method === 'closed') { store.save(true); app.quit(); return; }                        // Chrome closed
+    if (method === 'Target.targetDestroyed') {
+      if (prm.targetId === mainT) { mainT = null; closeHelper().catch(() => {}).finally(() => { store.save(true); setTimeout(() => app.quit(), 300); }); }  // you closed LaunchPad
+      else if (helper && prm.targetId === helper.panelT) { helper.panelT = null; }
+      else if (helper && prm.targetId === helper.siteT) navState();
+    }
+    if (method === 'Target.targetInfoChanged' && helper && prm.targetInfo && prm.targetInfo.targetId === helper.siteT) navState();
+  });
+}
+
+app.on('second-instance', () => { openMain().catch(() => {}); });
+app.whenReady().then(() => start().catch((e) => {
+  dialog.showErrorBox('LaunchPad', String(e && e.message || e));
+  app.quit();
+}));
+app.on('window-all-closed', () => { /* LaunchPad has no windows of its own: it lives in Chrome */ });
 app.on('before-quit', () => store.save(true));

@@ -20,7 +20,7 @@ if ((Get-FileHash (Join-Path $dist 'electron.exe')).Hash -ne (Get-FileHash (Join
 # 2. The app: our JavaScript only (no libraries)
 $dest = Join-Path $build 'app'
 New-Item -ItemType Directory $dest | Out-Null
-foreach ($f in 'main.js', 'preload.js', 'uninstall.js') { Copy-Item (Join-Path $root $f) $dest }
+foreach ($f in 'main.js', 'uninstall.js') { Copy-Item (Join-Path $root $f) $dest }
 foreach ($d in 'ui', 'assets', 'lib') { Copy-Item (Join-Path $root $d) (Join-Path $dest $d) -Recurse }
 # package.json without dev tools; productName keeps the data folder %APPDATA%\LaunchPad (your logins stay)
 $p = [ordered]@{ name = $pkg.name; productName = $pkg.productName; version = $ver; description = $pkg.description; main = 'main.js'; private = $true; dependencies = $pkg.dependencies }
