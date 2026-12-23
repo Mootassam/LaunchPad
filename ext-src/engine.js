@@ -12,8 +12,25 @@ let helper = null;               // { pid, sid, queue, tabId, windowId }
 L.saveText = (text) => { chrome.storage.local.set({ lpdata: text }); };
 function load() {
   if (store) return Promise.resolve(store);
-  if (!loading) loading = chrome.storage.local.get(['lpdata']).then((r) => { L.initText = r.lpdata || null; store = new Store('lp'); return store; });
+  if (!loading) loading = chrome.storage.local.get(['lpdata']).then(async (r) => { L.initText = r.lpdata || null; store = new Store('lp'); await seed(); return store; });
   return loading;
+}
+// first run: GlotChat with all its details, logo and pictures, ready to list
+async function dataUrl(file) {
+  const res = await fetch(chrome.runtime.getURL(file));
+  const type = res.headers.get('content-type') || (/\.png$/.test(file) ? 'image/png' : 'image/jpeg');
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  let bin = ''; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return `data:${type.split(';')[0]};base64,${btoa(bin)}`;
+}
+async function seed() {
+  if (!self.LP_SEED || store.products().length || !store.settings.firstRun) return;
+  const { _logo, _shots, _sha, ...fields } = self.LP_SEED;
+  const logo = await dataUrl(_logo).catch(() => '');
+  const shots = []; for (const f of _shots) { const d = await dataUrl(f).catch(() => ''); if (d) shots.push(d); }
+  store.addProduct({ ...fields, logo, screenshots: shots });
+  store.setSettings({ firstRun: false, installerShas: { [fields.installerPath]: _sha } });
+  store.save(true);
 }
 async function getHelper() {
   if (helper) return helper;

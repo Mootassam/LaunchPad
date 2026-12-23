@@ -55,6 +55,8 @@ for (const f of ['app.css', 'app.js', 'common.js', 'helper.css', 'helper.html', 
   fs.writeFileSync(path.join(ui, f), t);
 }
 fs.copyFileSync(path.join(src, 'bridge.js'), path.join(ui, 'bridge.js'));
-for (const f of ['manifest.json', 'bg.js', 'engine.js']) fs.copyFileSync(path.join(src, f), path.join(ext, f));
+for (const f of ['manifest.json', 'bg.js', 'seed.js', 'engine.js']) fs.copyFileSync(path.join(src, f), path.join(ext, f));
+fs.rmSync(path.join(ext, 'seed'), { recursive: true, force: true });
+fs.cpSync(path.join(src, 'seed'), path.join(ext, 'seed'), { recursive: true });
 fs.copyFileSync(path.join(root, 'assets', 'icon.png'), path.join(ext, 'icon.png'));
 console.log('extension built:', ext);
