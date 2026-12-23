@@ -20,3 +20,10 @@ Dev: `node_modules\electron\dist\electron.exe .` · tests: `npm test` ·
 installer: `powershell -ExecutionPolicy Bypass -File build.ps1` ·
 install on this PC when Smart App Control blocks Setup.exe:
 `node_modules\electron\dist\electron.exe tools\install-local.js`
+
+## Chrome extension (recommended since 2026-12-22)
+
+`extension\` is LaunchPad as a Chrome extension: it works inside your normal Chrome, so Google sign-in
+and Cloudflare checks just work. Build it with `node tools/build-ext.js` (copies `lib\` + `ui\` and the
+hand-written files in `ext-src\`). Install: Chrome → `chrome://extensions` → Developer mode → Load unpacked → `extension`.
+Move your data from the app: Settings → Restore… → choose a LaunchPad backup / `LaunchPad-import.json`.

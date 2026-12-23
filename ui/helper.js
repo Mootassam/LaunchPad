@@ -8,9 +8,15 @@ let H = null;               // helper state from the engine
 let nav = { url: '', back: false, fwd: false, loading: false };
 let lastResult = '';
 let showAll = false;
+let loaded = false;
 
 function render() {
-  if (!H) { hp.innerHTML = '<div class="hp-empty"><span class="spin"></span></div>'; return; }
+  if (!H) {
+    hp.innerHTML = loaded && window.chrome && chrome.runtime && chrome.runtime.id
+      ? `<div class="hp-empty" style="flex-direction:column;gap:12px;text-align:center;padding:24px"><b style="font-size:15px">No site open yet</b><span style="color:var(--muted)">Open LaunchPad and press <b>Start</b> on a site. It opens in a tab and your texts appear here.</span><button class="btn primary" data-a="dash">Open LaunchPad</button></div>`
+      : '<div class="hp-empty"><span class="spin"></span></div>';
+    return;
+  }
   document.documentElement.dataset.theme = H.dark ? 'dark' : 'light';
   const s = H.site; const r = H.rec; const st = r.status;
   const MAIN = ['name', 'tagline', 'short', 'long', 'website', 'download', 'email', 'contactName', 'publisher', 'version', 'category', 'tags', 'pricing', 'price'];
@@ -24,7 +30,7 @@ function render() {
     <button class="btn xs icon ghost" data-a="reload" title="Reload">${nav.loading ? '<span class="spin" style="width:12px;height:12px"></span>' : I('reload', 'sm')}</button>
     <input class="inp grow" id="addr" value="${esc(nav.url)}" spellcheck="false" title="${esc(nav.url)}">
     <button class="btn xs icon ghost" data-a="home" title="Back to the submit page">${I('home', 'sm')}</button>
-    <button class="btn xs icon ghost" data-a="external" title="Open in my browser">${I('ext', 'sm')}</button>
+    ${window.chrome && chrome.runtime && chrome.runtime.id ? '' : `<button class="btn xs icon ghost" data-a="external" title="Open in my browser">${I('ext', 'sm')}</button>`}
   </div>
   <div class="hp-head">${favicon(s)}<div class="grow"><h2 class="ellipsis">${esc(s.name)}</h2>
     <div class="row wrap" style="gap:6px;margin-top:5px"><span class="pill st-${st}">${STATUS[st].label}</span><span class="tag">${esc(KIND[s.kind] || '')}</span>${s.cost !== 'free' ? `<span class="tag ${s.cost}">${s.cost === 'paid' ? 'Paid' : 'Free + paid'}</span>` : ''}${s.lang === 'zh' ? '<span class="tag lang">中文 texts</span>' : ''}</div></div></div>
@@ -56,6 +62,7 @@ function flash(k) { const el = document.querySelector(`.fitem[data-k="${k}"]`); 
 const valueOf = (k) => (H.fields.find((f) => f.k === k) || {}).v || '';
 
 const A = {
+  dash: () => lp.openDashboard(),
   back: () => lp.helperNav('back'), fwd: () => lp.helperNav('fwd'), reload: () => lp.helperNav('reload'), home: () => lp.helperNav('home'), external: () => lp.helperNav('external'),
   fill: (el) => busyBtn(el, async () => {
     const r = await lp.helperFill(false);
@@ -103,4 +110,4 @@ lp.on('nav', (n) => {
 lp.on('changed', async (what) => { if (what === 'progress' || what === 'products' || what === 'settings') { const st = await lp.helperState(); if (st) { H = st; if (document.activeElement && ['lurl', 'addr'].includes(document.activeElement.id)) return; render(); } } });
 lp.on('theme', ({ dark }) => { document.documentElement.dataset.theme = dark ? 'dark' : 'light'; });
 
-lp.helperState().then((st) => { if (st) { H = st; render(); } }).catch(() => {});
+lp.helperState().then((st) => { loaded = true; H = st || null; render(); }).catch(() => { loaded = true; render(); });

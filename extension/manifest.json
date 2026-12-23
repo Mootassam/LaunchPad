@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "LaunchPad",
+  "version": "1.0.0",
+  "description": "List your software on 160+ download sites, directories and launch platforms: fill their forms in one click and track every listing.",
+  "icons": { "16": "icon.png", "32": "icon.png", "48": "icon.png", "128": "icon.png" },
+  "action": { "default_title": "LaunchPad", "default_icon": "icon.png" },
+  "background": { "service_worker": "bg.js" },
+  "side_panel": { "default_path": "ui/helper.html" },
+  "permissions": ["storage", "unlimitedStorage", "sidePanel", "scripting", "tabs"],
+  "host_permissions": ["<all_urls>"],
+  "content_security_policy": { "extension_pages": "script-src 'self'; object-src 'self'" }
+}

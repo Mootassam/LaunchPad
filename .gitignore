@@ -3,3 +3,4 @@ build/
 installer_output/
 test/tmp/
 *.log
+LaunchPad-import.json
